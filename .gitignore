@@ -1,0 +1,9 @@
+# Build output
+*.exe
+
+# Windows cruft
+desktop.ini
+
+# Python
+__pycache__/
+*.pyc
