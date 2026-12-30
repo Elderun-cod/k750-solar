@@ -29,10 +29,14 @@ class K750Battery
     const int POLL_MS = 4000;          // how often to ask the keyboard for a reading
     // -------------------------------
 
-    const string VERSION = "0.4.1";
-    // Update source (the GitHub repo this is released from).
+    const string VERSION = "0.5.0";
+    // ---- Update source (public GitHub release channel) ----
+    // Stable build: checks and self-updates from the public GitHub releases of
+    // Elderun-cod/k750-solar. The repo is public, so no token is needed.
     const string UPDATE_API = "https://api.github.com/repos/Elderun-cod/k750-solar";
     const string RELEASES_URL = "https://github.com/Elderun-cod/k750-solar/releases";
+    const string ASSET_NAME = "K750Battery.exe";
+    const string ASSET_DL = "https://github.com/Elderun-cod/k750-solar/releases/download/"; // + <tag>/<ASSET_NAME>
 
     const string APP_NAME = "K750Solar";                       // registry Run value name
     const string REG_RUN = @"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -281,8 +285,8 @@ class K750Battery
         return false;
     }
 
-    // Best-effort: a private repo (needs auth), an untrusted TLS cert, or being
-    // offline all end up in the catch and simply report no update.
+    // Best-effort: an untrusted TLS cert or being offline ends up in the catch
+    // and simply reports no update. The repo is public, so no token is needed.
     static void CheckUpdateOnce()
     {
         try
@@ -291,10 +295,10 @@ class K750Battery
             using (WebClient wc = new WebClient())
             {
                 wc.Headers.Add("User-Agent", "k750-solar/" + VERSION);
-                string json = wc.DownloadString(UPDATE_API + "/tags");
+                string json = wc.DownloadString(UPDATE_API + "/releases?per_page=20");
                 int[] best = ParseVer(VERSION);
                 string bestName = null;
-                foreach (Match m in Regex.Matches(json, "\"name\"\\s*:\\s*\"([^\"]+)\""))
+                foreach (Match m in Regex.Matches(json, "\"tag_name\"\\s*:\\s*\"([^\"]+)\""))
                 {
                     int[] v = ParseVer(m.Groups[1].Value);
                     if (Newer(v, best)) { best = v; bestName = m.Groups[1].Value; }
@@ -303,12 +307,61 @@ class K750Battery
                 {
                     updateVersion = bestName;
                     trayBat.BalloonTipTitle = "K750 update";
-                    trayBat.BalloonTipText = "Version " + bestName + " is available.";
+                    trayBat.BalloonTipText = "Version " + bestName + " is available \u2013 open the menu to update.";
                     trayBat.ShowBalloonTip(6000);
                 }
             }
         }
         catch { }
+    }
+
+    // Self-update: download the exe asset for the newest GitHub release, then
+    // hand off to a small batch script that waits for us to exit, swaps the exe
+    // in place and relaunches. No-op without a known newer version.
+    static void ApplyUpdate()
+    {
+        string tag = updateVersion;
+        if (tag == null) { Thread th = new Thread(CheckUpdateOnce); th.IsBackground = true; th.Start(); return; }
+        try
+        {
+            ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
+            string newExe = Path.Combine(Path.GetTempPath(), "K750Battery_new.exe");
+            using (WebClient wc = new WebClient())
+            {
+                wc.Headers.Add("User-Agent", "k750-solar/" + VERSION);
+                wc.DownloadFile(ASSET_DL + tag + "/" + ASSET_NAME, newExe);
+            }
+            byte[] head = new byte[2];
+            using (FileStream fs = File.OpenRead(newExe)) fs.Read(head, 0, 2);
+            if (head[0] != (byte)'M' || head[1] != (byte)'Z')
+                throw new Exception("downloaded file is not an executable");
+
+            string target = Application.ExecutablePath;
+            int pid = System.Diagnostics.Process.GetCurrentProcess().Id;
+            string bat = Path.Combine(Path.GetTempPath(), "k750_update.bat");
+            File.WriteAllText(bat,
+                "@echo off\r\n" +
+                ":wait\r\n" +
+                "tasklist /fi \"PID eq " + pid + "\" | find \"" + pid + "\" >nul && (ping -n 2 127.0.0.1 >nul & goto wait)\r\n" +
+                "copy /y \"" + newExe + "\" \"" + target + "\" >nul\r\n" +
+                "start \"\" \"" + target + "\"\r\n" +
+                "del \"" + newExe + "\" >nul 2>&1\r\n" +
+                "del \"%~f0\" >nul 2>&1\r\n");
+            System.Diagnostics.ProcessStartInfo psi =
+                new System.Diagnostics.ProcessStartInfo("cmd.exe", "/c \"" + bat + "\"");
+            psi.CreateNoWindow = true; psi.UseShellExecute = false;
+            System.Diagnostics.Process.Start(psi);
+            run = false;
+            trayBat.Visible = false;
+            if (trayLight != null) trayLight.Visible = false;
+            Application.Exit();
+        }
+        catch (Exception e)
+        {
+            trayBat.BalloonTipTitle = "K750 update";
+            trayBat.BalloonTipText = "Update failed: " + e.Message;
+            trayBat.ShowBalloonTip(6000);
+        }
     }
 
     static void UpdateChecker()
@@ -564,7 +617,7 @@ class K750Battery
         menu.MenuItems.Add("Save diagnostics report", delegate(object s, EventArgs e) { SaveDiagnostics(); });
         miUpdate = new MenuItem("Check for updates", delegate(object s, EventArgs e)
         {
-            if (updateVersion != null) { try { System.Diagnostics.Process.Start(RELEASES_URL); } catch { } }
+            if (updateVersion != null) { Thread th = new Thread(ApplyUpdate); th.IsBackground = true; th.Start(); }
             else { Thread th = new Thread(CheckUpdateOnce); th.IsBackground = true; th.Start(); }
         });
         menu.MenuItems.Add(miUpdate);
@@ -649,7 +702,7 @@ class K750Battery
                 : "Charging: unknown";
             if (st == 0 && estText != null) { miEstimate.Text = "Battery: " + estText; miEstimate.Visible = true; }
             else miEstimate.Visible = false;
-            miUpdate.Text = updateVersion != null ? "Get update " + updateVersion : "Check for updates";
+            miUpdate.Text = updateVersion != null ? "Update to " + updateVersion : "Check for updates";
 
             // Low-battery warning, once per drain (hysteresis).
             if (b >= 0 && b <= LOW_BATTERY && !lowWarned)

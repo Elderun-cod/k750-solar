@@ -43,11 +43,14 @@ IDLE_LUX = 50           # at/above this but below CHARGE_LUX: holding idle (yell
 POLL_SECS = 4           # how often to ask the keyboard for a fresh reading
 # ---------------------------------------------------------------------------
 
-VERSION = "0.4.1"
+VERSION = "0.5.0"
 
-# ---- Update source (the GitHub repo this is released from) -----------------
+# ---- Update source (public GitHub release channel) -------------------------
+# Stable build: checks and self-updates from the public GitHub releases of
+# Elderun-cod/k750-solar. The repo is public, so no token is needed.
 UPDATE_API = "https://api.github.com/repos/Elderun-cod/k750-solar"
 RELEASES_URL = "https://github.com/Elderun-cod/k750-solar/releases"
+RAW_SCRIPT_URL = "https://raw.githubusercontent.com/Elderun-cod/k750-solar/%s/k750_solar_tray.py"
 UPDATE_CHECK_SECS = 24 * 3600
 # ---------------------------------------------------------------------------
 
@@ -464,7 +467,7 @@ def save_diagnostics(icon=None, item=None):
         notify(battery_icon, "Diagnostics error: %s" % e, "K750")
 
 
-# ---- Update check ----------------------------------------------------------
+# ---- Update check / self-update (public GitHub release channel) ------------
 def parse_ver(s):
     s = (s or "").lstrip("vV").split("-")[0]
     parts = (s.split(".") + ["0", "0", "0"])[:3]
@@ -474,23 +477,31 @@ def parse_ver(s):
         return (0, 0, 0)
 
 
+def _http_get(url, timeout=8):
+    req = urllib.request.Request(url, headers={"User-Agent": "k750-solar/%s" % VERSION})
+    return urllib.request.urlopen(req, timeout=timeout)
+
+
 def check_update_once():
-    # Best-effort: a private repo (needs auth), an untrusted TLS cert, or being
-    # offline all land here quietly and simply report no update.
+    # Best-effort: an untrusted TLS cert or being offline lands here quietly and
+    # simply reports no update. The repo is public, so no token is needed.
     try:
-        req = urllib.request.Request(UPDATE_API + "/tags",
-                                     headers={"User-Agent": "k750-solar/%s" % VERSION})
-        with urllib.request.urlopen(req, timeout=8) as resp:
-            tags = json.load(resp)
+        with _http_get(UPDATE_API + "/releases?per_page=20") as resp:
+            rels = json.load(resp)
         best = None
-        for t in tags:
-            v = parse_ver(t.get("name", ""))
+        for rel in rels:
+            if rel.get("draft") or rel.get("prerelease"):
+                continue
+            tag = rel.get("tag_name") or rel.get("name") or ""
+            v = parse_ver(tag)
             if best is None or v > best[0]:
-                best = (v, t.get("name"))
+                best = (v, tag)
         if best and best[0] > parse_ver(VERSION):
             if update_available["version"] != best[1]:
                 update_available["version"] = best[1]
-                notify(battery_icon, "Version %s is available." % best[1], "K750 update")
+                notify(battery_icon,
+                       "Version %s is available \u2013 use the menu to update." % best[1],
+                       "K750 update")
             return True
     except Exception:
         pass
@@ -508,15 +519,36 @@ def update_checker():
 
 def update_line(item=None):
     v = update_available["version"]
-    return "Get update %s" % v if v else "Check for updates"
+    return "Update to %s" % v if v else "Check for updates"
+
+
+def apply_update():
+    """Self-update: fetch the released script for the available tag from GitHub,
+    replace this file in place, and restart. No-op without a known newer
+    version."""
+    tag = update_available["version"]
+    if not tag:
+        return
+    try:
+        with _http_get(RAW_SCRIPT_URL % tag, timeout=30) as resp:
+            new_src = resp.read()
+        if b"K750 Solar tray applet" not in new_src[:400]:
+            raise ValueError("downloaded file does not look like the applet")
+        script = os.path.abspath(__file__)
+        tmp = script + ".new"
+        with open(tmp, "wb") as f:
+            f.write(new_src)
+        os.replace(tmp, script)
+        notify(battery_icon, "Updated to %s \u2013 restarting." % tag, "K750 update")
+        state["run"] = False
+        os.execv(sys.executable, [sys.executable, script] + sys.argv[1:])
+    except Exception as e:
+        notify(battery_icon, "Update failed: %s" % e, "K750 update")
 
 
 def do_update(icon, item):
     if update_available["version"]:
-        try:
-            webbrowser.open(RELEASES_URL)
-        except Exception:
-            pass
+        threading.Thread(target=apply_update, daemon=True).start()
     else:
         threading.Thread(target=check_update_once, daemon=True).start()
 
